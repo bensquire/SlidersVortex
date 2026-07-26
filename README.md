@@ -40,16 +40,13 @@ external assets.
 
 ## Install
 
-Download the zip from
-[Releases](https://github.com/bensquire/SlidersVortex/releases/latest), then:
-
-```sh
-# Releases are self-signed, not notarized, so macOS quarantines the download.
-xattr -dr com.apple.quarantine ~/Downloads/SlidersVortex.saver
-```
-
-Double-click the `.saver` (or move it into `~/Library/Screen Savers/`), then
+Download and unzip the release from
+[Releases](https://github.com/bensquire/SlidersVortex/releases/latest),
+double-click the `.saver` (or move it into `~/Library/Screen Savers/`), then
 pick **Sliders Vortex** in System Settings → Screen Saver.
+
+Releases are signed with a Developer ID and notarized by Apple, so they
+install without a Gatekeeper warning.
 
 Universal binary — Apple Silicon and Intel, macOS 11+.
 
@@ -95,17 +92,20 @@ that agree only by convention: `Info.plist`, `VortexView.swift`, and
 
 ## Releasing
 
-Tag and push; CI builds, verifies both architectures, and publishes the zip.
+Tag and push; CI builds, signs, notarizes, staples, verifies both
+architectures, and publishes the zip.
 
 ```sh
 git tag v1.1.0 && git push --tags
 ```
 
-Releases are **ad-hoc self-signed** — no Apple Developer account and no
-secrets in the repo. The cost is the quarantine step above. Switching to a
-notarized build later means setting `CODESIGN_IDENTITY` to a Developer ID
-(`build.sh` already adds the hardened runtime and timestamp when the identity
-isn't `-`) and adding a `notarytool` step.
+Signing needs six repository secrets — a Developer ID Application cert
+(`SIGNING_CERTIFICATE_P12_BASE64`, `SIGNING_CERTIFICATE_PASSWORD`),
+`APPLE_TEAM_ID`, and an App Store Connect key for `notarytool`
+(`APPLE_API_KEY_BASE64`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`). CI fails
+rather than publishing if the bundle turns out not to be Developer ID signed.
+
+Local `make build` still signs ad-hoc, which is all a local install needs.
 
 ## License
 
