@@ -1,0 +1,123 @@
+name: Release
+
+# Builds an ad-hoc self-signed .saver, zips it, and publishes a GitHub
+# Release. Trigger: push a tag matching `v*` (e.g. `git tag v1.1.0 && git
+# push --tags`).
+#
+# No repository secrets are needed. The trade-off of self-signing is that the
+# bundle is not notarized, so macOS quarantines it on download and the
+# recipient clears the flag once — the release notes below spell that out.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version (without leading v). Defaults to the current tag."
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, sign, publish
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          NUMERIC_VERSION="${VERSION%%-*}"
+          IS_PRERELEASE=false
+          [[ "$VERSION" == *-* ]] && IS_PRERELEASE=true
+          echo "version=$VERSION"                 >> "$GITHUB_OUTPUT"
+          echo "numeric_version=$NUMERIC_VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$IS_PRERELEASE"        >> "$GITHUB_OUTPUT"
+
+      - name: Lint and test
+        run: |
+          make lint
+          make test
+
+      - name: Build (ad-hoc self-signed)
+        env:
+          VERSION: ${{ steps.ver.outputs.numeric_version }}
+          CODESIGN_IDENTITY: "-"
+        run: ./build.sh
+
+      - name: Verify bundle before publishing
+        run: |
+          SAVER=SlidersVortex.saver
+          lipo -archs "$SAVER/Contents/MacOS/SlidersVortex" | grep -q "arm64"
+          lipo -archs "$SAVER/Contents/MacOS/SlidersVortex" | grep -q "x86_64"
+          codesign --verify --strict --verbose=2 "$SAVER"
+          PLIST_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" \
+            "$SAVER/Contents/Info.plist")
+          test "$PLIST_VERSION" = "${{ steps.ver.outputs.numeric_version }}"
+
+      - name: Package
+        run: |
+          scripts/make-zip.sh SlidersVortex.saver \
+            "dist/SlidersVortex-${{ steps.ver.outputs.version }}.zip"
+
+      - name: Generate release notes
+        run: |
+          PREV=$(git tag --sort=-creatordate | grep -v "^${GITHUB_REF_NAME}$" | head -1 || true)
+          {
+            echo "## Sliders Vortex ${{ steps.ver.outputs.version }}"
+            echo
+            if [[ -n "$PREV" ]]; then
+              echo "### Changes since $PREV"
+              git log --pretty='- %s' "$PREV..HEAD" -- ':!.github' | head -50
+            else
+              echo "First tagged release."
+            fi
+            echo
+            echo "### Install"
+            echo "1. Download and unzip \`SlidersVortex.saver\` below"
+            echo "2. This build is **self-signed, not notarized**, so macOS quarantines"
+            echo "   it on download. Clear that once:"
+            echo
+            echo '   ```sh'
+            echo '   xattr -dr com.apple.quarantine ~/Downloads/SlidersVortex.saver'
+            echo '   ```'
+            echo
+            echo "3. Double-click the \`.saver\`, or move it to \`~/Library/Screen Savers/\`"
+            echo "4. Pick **Sliders Vortex** in System Settings → Screen Saver"
+            echo
+            echo "Universal (Apple Silicon + Intel), macOS 11+."
+          } > release_notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PRERELEASE_FLAG=""
+          [[ "${{ steps.ver.outputs.prerelease }}" == "true" ]] && PRERELEASE_FLAG="--prerelease"
+          gh release create "${GITHUB_REF_NAME}" \
+            "dist/SlidersVortex-${{ steps.ver.outputs.version }}.zip" \
+            --title "Sliders Vortex ${{ steps.ver.outputs.version }}" \
+            --notes-file release_notes.md \
+            $PRERELEASE_FLAG
+
+      - name: Upload artifact (for manual inspection)
+        uses: actions/upload-artifact@v4
+        with:
+          name: SlidersVortex-${{ steps.ver.outputs.version }}
+          path: dist/SlidersVortex-${{ steps.ver.outputs.version }}.zip
+          retention-days: 14

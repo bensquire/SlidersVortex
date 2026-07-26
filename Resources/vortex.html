@@ -1,0 +1,1142 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<title>Vortex</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    background: #000; overflow: hidden;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  .err {
+    position: fixed; inset: 0; display: none;
+    background: #200; color: #faa; padding: 24px;
+    font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; z-index: 9;
+  }
+
+</style>
+</head>
+<body>
+  
+  <canvas id="c"></canvas>
+  <div class="err" id="err"></div>
+
+<!-- ============================================================
+     STREAK SHADER — four vertices per particle (quad corners:
+     aAlong 0/1 = tail/head × aSide ±1 = left/right), indexed into
+     two triangles. All corners share the per-particle attribs; the
+     shader projects head and tail and offsets across the segment.
+============================================================ -->
+<script id="vs-streak" type="x-shader/x-vertex">
+precision highp float;
+attribute float aAngle, aR, aZ0, aSpeed;
+attribute float aHue, aBright;
+attribute float aSwirl, aWobAmp, aWobFreq, aWobPhase, aTwk;
+attribute float aAlong;  // 0 = tail, 1 = head
+attribute float aSide;   // -1 or +1 (perpendicular offset)
+
+uniform vec2  uRes;
+uniform float uFocal;
+uniform float uTime;
+uniform float uTubeSpin;
+uniform vec2  uBendPx;
+uniform float uZNear, uZFar;
+uniform float uTailMs;
+uniform float uDpr;
+// Up to 4 concurrent shocks: (x, y, radius px, intensity 0..1)
+uniform vec4  uShocks[4];
+
+varying float vAlpha;
+varying vec3  vColor;
+varying float vAlong;
+varying float vSide;
+varying float vShock;   // 0..1 shock kick
+
+vec3 colorForHue(float h) {
+  if (h < 0.5)      return vec3(0.157, 0.353, 0.706);
+  else if (h < 1.5) return vec3(0.275, 0.588, 0.902);
+  else if (h < 2.5) return vec3(0.510, 0.902, 0.961);
+  else              return vec3(0.902, 0.980, 1.000);
+}
+
+// Thin radial band at |distance - radius| for each shock
+float shockKick(vec2 pos) {
+  float k = 0.0;
+  for (int i = 0; i < 4; i++) {
+    vec4 s = uShocks[i];
+    if (s.w <= 0.0) continue;
+    float d = distance(pos, s.xy);
+    // Band width grows slightly as the ring ages (encoded via intensity: at
+    // full intensity band is tight, as intensity fades band broadens)
+    float bw = 28.0 + 80.0 * (1.0 - s.w);
+    float t = (d - s.z) / bw; float band = exp(-t*t);
+    k += band * s.w;
+  }
+  return clamp(k, 0.0, 1.8);
+}
+
+vec2 project(float ts, float zRange, out float zOut) {
+  float travel = ts * aSpeed;
+  float z = aZ0 - travel;
+  z = uZNear + mod(z - uZNear, zRange);
+  if (z < 0.0) z += zRange;
+  zOut = z;
+  float ang = aAngle + aSwirl * ts + uTubeSpin;
+  float rNow = aR + sin(ts * aWobFreq + aWobPhase) * aWobAmp;
+  float zf = (z - uZNear) / zRange;
+  vec2 bend = uBendPx * zf * zf;
+  float scale = uFocal / z;
+  vec2 center = uRes * 0.5;
+  return center + bend + vec2(cos(ang), sin(ang)) * rNow * scale;
+}
+
+void main() {
+  float zRange = uZFar - uZNear;
+  // Project BOTH endpoints so we can compute segment direction.
+  float zHead, zTail;
+  vec2 pHead = project(uTime,              zRange, zHead);
+  vec2 pTail = project(uTime - uTailMs,    zRange, zTail);
+
+  // Pick which endpoint this vertex belongs to.
+  vec2 pos = mix(pTail, pHead, aAlong);
+  float z  = mix(zTail, zHead, aAlong);
+
+  // Perpendicular to the segment direction.
+  vec2 seg = pHead - pTail;
+  float segLen = length(seg);
+  vec2 dir = segLen > 0.5 ? seg / segLen : vec2(1.0, 0.0);
+  vec2 perp = vec2(-dir.y, dir.x);
+
+  // Streak width scales with nearness so near streaks are fatter.
+  float nearness = clamp(1.0 / (z * z + 0.15), 0.0, 8.0);
+  float width = (0.9 + nearness * 1.3) * uDpr;
+
+  // Shock kick: widen the streak and add brightness as a ring passes
+  float kick = shockKick(pHead);
+  width *= 1.0 + kick * 1.2;
+
+  pos += perp * aSide * width;
+
+  vec2 clip = (pos / uRes) * 2.0 - 1.0;
+  clip.y = -clip.y;
+  gl_Position = vec4(clip, 0.0, 1.0);
+
+  float farFade  = clamp((uZFar - z) / (uZFar * 0.4), 0.0, 1.0);
+  float nearFade = z < (uZNear + 0.25) ? clamp((z - uZNear) / 0.25, 0.0, 1.0) : 1.0;
+  float twinkle  = 0.78 + 0.22 * sin(uTime * 0.004 + aTwk);
+  vAlpha = aBright * farFade * nearFade * twinkle;
+  vColor = colorForHue(aHue);
+  vAlong = aAlong;
+  vSide  = aSide;
+  vShock = kick;
+}
+</script>
+<script id="fs-streak" type="x-shader/x-fragment">
+precision highp float;
+varying float vAlpha;
+varying vec3  vColor;
+varying float vAlong;
+varying float vSide;
+varying float vShock;
+void main() {
+  // Fade along length (head bright, tail dim) and across width (center bright, edges 0).
+  float along = vAlong;            // 0 at tail, 1 at head
+  float widthFalloff = 1.0 - abs(vSide);
+  widthFalloff = pow(widthFalloff, 1.2);
+  float a = vAlpha * (0.25 + 0.75 * along) * widthFalloff;
+  a *= 1.0 + vShock * 1.8;
+  vec3 c = mix(vColor, vec3(0.85, 0.95, 1.0), clamp(vShock * 0.6, 0.0, 0.8));
+  gl_FragColor = vec4(c * a, a);
+}
+</script>
+
+<!-- ============================================================
+     POINT SPRITE SHADER — glints & haze (round sprites).
+============================================================ -->
+<script id="vs-pt" type="x-shader/x-vertex">
+precision highp float;
+attribute float aAngle, aR, aZ0, aSpeed;
+attribute float aHue, aBright;
+attribute float aSwirl, aWobAmp, aWobFreq, aWobPhase, aTwk;
+attribute float aKind; // 1 glint, 2 haze
+
+uniform vec2  uRes;
+uniform float uFocal;
+uniform float uTime;
+uniform float uTubeSpin;
+uniform vec2  uBendPx;
+uniform float uZNear, uZFar;
+uniform float uDpr;
+uniform vec4  uShocks[4];
+
+varying float vAlpha;
+varying vec3  vColor;
+varying float vKind;
+varying float vShock;
+
+vec3 colorForHue(float h) {
+  if (h < 0.5)      return vec3(0.157, 0.353, 0.706);
+  else if (h < 1.5) return vec3(0.275, 0.588, 0.902);
+  else if (h < 2.5) return vec3(0.510, 0.902, 0.961);
+  else              return vec3(0.902, 0.980, 1.000);
+}
+
+float shockKick(vec2 pos) {
+  float k = 0.0;
+  for (int i = 0; i < 4; i++) {
+    vec4 s = uShocks[i];
+    if (s.w <= 0.0) continue;
+    float d = distance(pos, s.xy);
+    float bw = 28.0 + 80.0 * (1.0 - s.w);
+    float t = (d - s.z) / bw; float band = exp(-t*t);
+    k += band * s.w;
+  }
+  return clamp(k, 0.0, 1.8);
+}
+
+void main() {
+  float zRange = uZFar - uZNear;
+  float travel = uTime * aSpeed;
+  float z = aZ0 - travel;
+  z = uZNear + mod(z - uZNear, zRange);
+  if (z < 0.0) z += zRange;
+
+  float ang = aAngle + aSwirl * uTime + uTubeSpin;
+  float rNow = aR + sin(uTime * aWobFreq + aWobPhase) * aWobAmp;
+  float zf = (z - uZNear) / zRange;
+  vec2 bend = uBendPx * zf * zf;
+  float scale = uFocal / z;
+  vec2 center = uRes * 0.5;
+  vec2 pos = center + bend + vec2(cos(ang), sin(ang)) * rNow * scale;
+
+  vec2 clip = (pos / uRes) * 2.0 - 1.0;
+  clip.y = -clip.y;
+  gl_Position = vec4(clip, 0.0, 1.0);
+
+  float nearness = clamp(1.0 / (z * z + 0.15), 0.0, 8.0);
+  float sizePx;
+  if (aKind < 1.5) sizePx = (8.0 + nearness * 28.0);   // glint
+  else             sizePx = (20.0 + nearness * 90.0);  // haze
+  // Shock kick: briefly enlarge sprites on the ring's path
+  float kick = shockKick(pos);
+  sizePx *= 1.0 + kick * 0.9;
+  gl_PointSize = sizePx * uDpr;
+
+  float farFade  = clamp((uZFar - z) / (uZFar * 0.4), 0.0, 1.0);
+  float nearFade = z < (uZNear + 0.25) ? clamp((z - uZNear) / 0.25, 0.0, 1.0) : 1.0;
+  float twinkle  = 0.78 + 0.22 * sin(uTime * 0.004 + aTwk);
+  vAlpha = aBright * farFade * nearFade * twinkle;
+  vColor = colorForHue(aHue);
+  vKind  = aKind;
+  vShock = kick;
+}
+</script>
+<script id="fs-pt" type="x-shader/x-fragment">
+precision highp float;
+varying float vAlpha;
+varying vec3  vColor;
+varying float vKind;
+varying float vShock;
+void main() {
+  vec2 uv = gl_PointCoord * 2.0 - 1.0;
+  float d = length(uv);
+  if (d > 1.0) discard;
+  float a; vec3 c;
+  if (vKind < 1.5) {
+    // Glint — bright white core + cyan halo
+    float core = pow(max(0.0, 1.0 - d * 3.0), 2.0);
+    float halo = pow(1.0 - d, 2.8);
+    a = (halo * 0.5 + core) * vAlpha;
+    c = mix(vColor, vec3(1.0), core);
+  } else {
+    // Haze
+    float falloff = pow(1.0 - d, 3.0);
+    a = falloff * vAlpha * 0.22;
+    c = vColor * 0.9;
+  }
+  a *= 1.0 + vShock * 1.5;
+  c = mix(c, vec3(0.9, 0.97, 1.0), clamp(vShock * 0.5, 0.0, 0.7));
+  gl_FragColor = vec4(c * a, a);
+}
+</script>
+
+<!-- ============================================================
+     BACKGROUND gradient
+============================================================ -->
+<script id="vs-bg" type="x-shader/x-vertex">
+precision highp float;
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }
+</script>
+<script id="fs-bg" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 vUv;
+uniform vec2  uRes;
+uniform vec2  uVp;
+uniform float uTime;
+uniform float uTubeSpin;
+
+// Cheap hash + value noise for fog layers
+float hash21(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
+float vnoise(vec2 p){
+  vec2 i = floor(p); vec2 f = fract(p);
+  float a = hash21(i);
+  float b = hash21(i + vec2(1.0,0.0));
+  float c = hash21(i + vec2(0.0,1.0));
+  float d = hash21(i + vec2(1.0,1.0));
+  vec2 u = f*f*(3.0-2.0*f);
+  return mix(mix(a,b,u.x), mix(c,d,u.x), u.y);
+}
+
+// Additive fog band. s = polar coords (theta, logR) already oriented.
+// octaves of noise streaked along theta so it reads like moving mist on a wall.
+float fogBand(vec2 s, float scale){
+  float n = vnoise(s * scale);
+  n += 0.5 * vnoise(s * scale * 2.1 + 7.3);
+  n *= (1.0/1.5);
+  // soften low end so bands feel wispy not solid
+  return smoothstep(0.35, 0.95, n);
+}
+
+// fogBand sampled on a theta coordinate, made continuous across the atan()
+// branch cut at th = ±π. The theta multipliers are non-integer, so the
+// noise doesn't naturally wrap; near the cut we cross-fade toward the
+// average of the two theta unwrappings so both sides meet at the same
+// value. th2 (theta unwrapped by a full turn) and the blend weight w are
+// shared by all three fog layers, so the caller computes them once.
+// Away from the cut (w == 0) this is exactly the original fogBand.
+float fogBandWrap(float th, float th2, float w, float thMul, float xOff, float y, float scale){
+  float f = fogBand(vec2(th * thMul + xOff, y), scale);
+  if (w > 0.0) {
+    f = mix(f, fogBand(vec2(th2 * thMul + xOff, y), scale), w);
+  }
+  return f;
+}
+
+void main() {
+  vec2 px = vUv * uRes;
+  float minDim = min(uRes.x, uRes.y);
+  vec2 d2 = px - uVp;
+  float d  = length(d2) / minDim;
+  float th = atan(d2.y, d2.x);   // angle around vp
+
+  // ---- Edge silhouette ripples ----
+  // Displace the radial coordinate used for the vignette & halo by a slow
+  // sinusoidal wave around theta. Two components at different frequencies
+  // and counter-rotations so the undulation never reads as periodic.
+  float ripple =
+      0.018 * sin(th * 5.0 + uTime * 0.00055 + uTubeSpin * 1.2) +
+      0.012 * sin(th * 9.0 - uTime * 0.00032 - uTubeSpin * 0.7) +
+      0.007 * sin(th * 13.0 + uTime * 0.00078);
+  // Ripples apply most at the outer wall, taper toward the core so the dark
+  // pupil stays round.
+  float rippleGain = smoothstep(0.15, 0.6, d);
+  float dr = d + ripple * rippleGain;
+
+  // ---- Base vignette / halo (uses the rippled distance) ----
+  vec3 col = vec3(0.012, 0.031, 0.086);
+  float halo = smoothstep(0.85, 0.15, dr) * smoothstep(0.0, 0.15, dr);
+  col += vec3(0.098, 0.333, 0.706) * halo * 0.25;
+
+  // ---- Depth fog layers ----
+  // Three translucent "wall" bands at increasing scales + different rotation
+  // rates. Reading them in (theta, log(radius)) space makes them parallax
+  // correctly as wall texture: near bands sweep past quickly, far bands
+  // barely move. Gated by the halo so they only show where a wall exists.
+  float lr = log(max(d, 0.02));
+  // Seam factors shared by the three fog layers: blend within 0.35 rad
+  // of the atan() cut at ±π toward the other theta unwrapping.
+  float thW = smoothstep(3.14159265 - 0.35, 3.14159265, abs(th)) * 0.5;
+  float th2 = th - sign(th) * 6.28318531;
+  // Layer 1 — near wall (biggest, fastest)
+  float f1 = fogBandWrap(th, th2, thW, 1.2,  uTubeSpin * 1.9  + uTime * 0.00020,
+                         lr * 1.4 - uTime * 0.00018, 2.2);
+  // Layer 2 — mid
+  float f2 = fogBandWrap(th, th2, thW, 1.6, -uTubeSpin * 0.85 - uTime * 0.00013,
+                         lr * 2.0 - uTime * 0.00010, 3.4);
+  // Layer 3 — far (smallest scale, slowest counter-rot)
+  float f3 = fogBandWrap(th, th2, thW, 2.1,  uTubeSpin * 0.35 + uTime * 0.00006,
+                         lr * 2.8 - uTime * 0.00005, 5.0);
+
+  // Wall mask: fog only on the visible wall annulus
+  float wall = smoothstep(0.10, 0.35, dr) * smoothstep(1.05, 0.55, dr);
+
+  // Tint each band slightly differently so depth layers read as distinct
+  vec3 fogCol =
+      vec3(0.18, 0.42, 0.85) * f1 * 0.22 +   // near: cooler, brighter
+      vec3(0.12, 0.30, 0.70) * f2 * 0.18 +
+      vec3(0.06, 0.18, 0.50) * f3 * 0.14;    // far: dim, deep blue
+  col += fogCol * wall;
+
+  // Core darken (use original d so the pupil stays circular)
+  float core = smoothstep(0.35, 0.0, d);
+  col = mix(col, vec3(0.0, 0.008, 0.039), core * 0.92);
+
+  // ---- Starfield (was a separate additive full-screen pass; folded in
+  // here so we pay for one full-screen pass instead of two) ----
+  // Parallax: slow outward drift (not tied to particle speed, just ambient)
+  vec2 spx = d2;
+  spx.x += uTime * 0.006;
+  // Tile into cells; one star candidate per cell
+  vec2 cellUv = spx / vec2(minDim * 0.05);
+  vec2 cell = floor(cellUv);
+  float h1 = hash21(cell);
+  // Only ~25% of cells have a star
+  if (h1 >= 0.75) {
+    vec2 local = fract(cellUv) - 0.5;
+    float h2 = hash21(cell + 17.0);
+    float h3 = hash21(cell + 31.0);
+    // Star position within cell (jittered)
+    vec2 off = vec2(h2, h3) - 0.5;
+    float sd = length(local - off * 0.6);
+    // Star core + halo
+    float sCore = smoothstep(0.04, 0.0, sd);
+    float sHalo = smoothstep(0.25, 0.0, sd) * 0.35;
+    // Twinkle
+    float tw = 0.6 + 0.4 * sin(uTime * 0.003 + h1 * 60.0);
+    float bright = (sCore + sHalo) * tw;
+    // Tint: mostly cool white, some cyan/pale blue
+    vec3 tint = mix(vec3(0.82, 0.95, 1.0), vec3(0.55, 0.85, 1.0), h2);
+    // Mask: stars fill the whole frame; we only dim them a little where
+    // the bright tunnel mouth lives. Mask is anchored to the *screen center*
+    // (not the vp), so dragging the vp to the edge doesn't strand stars.
+    vec2 ctr = uRes * 0.5;
+    float dn = length(px - ctr) / minDim;
+    float mask = 0.55 + 0.45 * smoothstep(0.0, 0.25, dn);
+    // Dim right where the vp currently is (the bright core) so stars don't
+    // fight the streaks there; d is already |px - uVp| / minDim.
+    mask *= mix(0.35, 1.0, smoothstep(0.05, 0.35, d));
+    col += tint * bright * mask;
+  }
+
+  gl_FragColor = vec4(col, 1.0);
+}
+</script>
+
+<!-- ============================================================
+     LIGHTNING
+============================================================ -->
+<script id="vs-bolt" type="x-shader/x-vertex">
+precision highp float;
+attribute vec2  aPos;
+uniform vec2 uRes;
+void main() {
+  vec2 clip = (aPos / uRes) * 2.0 - 1.0;
+  clip.y = -clip.y;
+  gl_Position = vec4(clip, 0.0, 1.0);
+}
+</script>
+<script id="fs-bolt" type="x-shader/x-fragment">
+precision highp float;
+uniform vec3 uCol;
+uniform float uA;
+void main() { gl_FragColor = vec4(uCol * uA, uA); }
+</script>
+
+<!-- ============================================================
+     POST — chromatic aberration + vignette + cyan bloom tint
+============================================================ -->
+<script id="vs-post" type="x-shader/x-vertex">
+precision highp float;
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }
+</script>
+<script id="fs-post" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2  uRes;
+uniform vec2  uVp;
+uniform float uCA;
+uniform float uHueShift;  // radians; shifts overall color
+
+// Rotate hue via YIQ color-space trick
+vec3 hueShift(vec3 c, float h) {
+  const mat3 toYIQ = mat3(0.299, 0.596, 0.211,
+                          0.587, -0.274, -0.523,
+                          0.114, -0.322, 0.312);
+  const mat3 toRGB = mat3(1.0,     1.0,    1.0,
+                          0.9563, -0.2721, -1.1070,
+                          0.6210, -0.6474,  1.7046);
+  vec3 yiq = toYIQ * c;
+  float cs = cos(h), sn = sin(h);
+  yiq.yz = mat2(cs, -sn, sn, cs) * yiq.yz;
+  return toRGB * yiq;
+}
+
+void main() {
+  vec2 px = vUv * uRes;
+  vec2 dir = (px - uVp) / max(uRes.x, uRes.y);
+  float dist = length(dir);
+  float caMag = uCA * (0.4 + 2.0 * dist);
+  vec2 off = normalize(dir + 1e-6) * caMag / uRes;
+  float r = texture2D(uTex, vUv + off).r;
+  float g = texture2D(uTex, vUv      ).g;
+  float b = texture2D(uTex, vUv - off).b;
+  vec3 col = vec3(r, g, b);
+  // Drift hue — small angular range so we stay in the blue/cyan/teal family
+  col = hueShift(col, uHueShift);
+  float haloN = 1.0 - smoothstep(0.1, 0.9, dist);
+  col += vec3(0.06, 0.25, 0.35) * haloN * 0.08;
+  float v = smoothstep(0.45, 1.1, dist);
+  col *= 1.0 - v * 0.55;
+  gl_FragColor = vec4(col, 1.0);
+}
+</script>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const errEl  = document.getElementById('err');
+  const gl = canvas.getContext('webgl', { alpha: false, antialias: false, premultipliedAlpha: true });
+  if (!gl) { errEl.style.display='block'; errEl.textContent = 'WebGL not available.'; return; }
+
+  // VAO extension — lets us record attrib bindings once per program and
+  // replay with a single call every frame. Falls back to per-frame binds.
+  const vaoExt = gl.getExtension('OES_vertex_array_object');
+  function createVAO() { return vaoExt ? vaoExt.createVertexArrayOES() : null; }
+  function bindVAO(v)  { if (vaoExt) vaoExt.bindVertexArrayOES(v); }
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(s);
+      errEl.style.display='block'; errEl.textContent = 'Shader compile error:\n' + log + '\n\n' + src;
+      throw new Error(log);
+    }
+    return s;
+  }
+  function program(vsId, fsId) {
+    const vs = compile(gl.VERTEX_SHADER,   document.getElementById(vsId).textContent);
+    const fs = compile(gl.FRAGMENT_SHADER, document.getElementById(fsId).textContent);
+    const p = gl.createProgram(); gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(p);
+      errEl.style.display='block'; errEl.textContent = 'Link error:\n' + log;
+      throw new Error(log);
+    }
+    // Cache uniform/attrib locations so hot-path lookups don't hit the driver every frame.
+    const uCache = new Map(), aCache = new Map();
+    p._u = (n) => {
+      let v = uCache.get(n);
+      if (v === undefined) { v = gl.getUniformLocation(p, n); uCache.set(n, v); }
+      return v;
+    };
+    p._a = (n) => {
+      let v = aCache.get(n);
+      if (v === undefined) { v = gl.getAttribLocation(p, n); aCache.set(n, v); }
+      return v;
+    };
+    return p;
+  }
+
+  const progBg     = program('vs-bg',     'fs-bg');
+  const progStreak = program('vs-streak', 'fs-streak');
+  const progPt     = program('vs-pt',     'fs-pt');
+  const progBolt   = program('vs-bolt',   'fs-bolt');
+  const progPost   = program('vs-post',   'fs-post');
+
+  const quad = new Float32Array([-1,-1, 1,-1, -1,1, 1,1]);
+  const quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+
+  // ---------- Particle data ----------
+  // We split particles by KIND at init:
+  //   streaks  — indexed quads (4 verts / 6 indices per particle)
+  //   points   — rendered with gl.POINTS (glints + haze)
+  const TOTAL = 5400;
+  const Z_NEAR = 0.05, Z_FAR = 6.0, TUBE_R = 1.0;
+
+  // build raw random set, then partition
+  const streakBase = []; // array of {angle,r,z0,speed,hue,bright,swirl,wobA,wobF,wobP,twk}
+  const pointBase  = []; // same plus kind (1 glint / 2 haze)
+
+  for (let i = 0; i < TOTAL; i++) {
+    const roll = Math.random();
+    const hue  = roll < 0.07 ? 3 : (roll < 0.32 ? 2 : (roll < 0.75 ? 1 : 0));
+    const base = {
+      angle: Math.random() * Math.PI * 2,
+      r: TUBE_R * (0.85 + Math.random() * 0.25),
+      z0: Z_NEAR + Math.random() * (Z_FAR - Z_NEAR),
+      speed: 0.0014 + Math.random() * 0.0020,
+      hue,
+      bright: 0.5 + Math.random() * 0.9,
+      swirl: (Math.random() - 0.5) * 0.00035,
+      wobA: 0.02 + Math.random() * 0.05,
+      wobF: 0.0008 + Math.random() * 0.0014,
+      wobP: Math.random() * Math.PI * 2,
+      twk:  Math.random() * Math.PI * 2,
+    };
+    const k = Math.random();
+    if (k < 0.10) pointBase.push({ ...base, kind: 1 });       // glint
+    else if (k < 0.22) pointBase.push({ ...base, kind: 2 });  // haze
+    else streakBase.push(base);
+  }
+
+  // Streak buffer: 4 verts per particle (quad corners), indexed into two
+  // triangles, 13 floats each (11 shared + aAlong + aSide). Indexing means
+  // the (expensive, two-projection) vertex shader runs 4× per streak
+  // instead of 6×.
+  // Quad corners: tail-left, tail-right, head-left, head-right
+  const STREAK_STRIDE = 13;
+  const CORNERS = [
+    // along, side
+    [0, -1], [0, +1], [1, -1], [1, +1],
+  ];
+  const streakData = new Float32Array(streakBase.length * 4 * STREAK_STRIDE);
+  const streakIdx = new Uint16Array(streakBase.length * 6);
+  for (let i = 0; i < streakBase.length; i++) {
+    const s = streakBase[i];
+    const vb = i * 4;
+    // tri 1: TL, TR, HL   tri 2: TR, HR, HL
+    streakIdx.set([vb, vb+1, vb+2, vb+1, vb+3, vb+2], i * 6);
+    for (let v = 0; v < 4; v++) {
+      const o = (vb + v) * STREAK_STRIDE;
+      streakData[o+0] = s.angle;
+      streakData[o+1] = s.r;
+      streakData[o+2] = s.z0;
+      streakData[o+3] = s.speed;
+      streakData[o+4] = s.hue;
+      streakData[o+5] = s.bright;
+      streakData[o+6] = s.swirl;
+      streakData[o+7] = s.wobA;
+      streakData[o+8] = s.wobF;
+      streakData[o+9] = s.wobP;
+      streakData[o+10] = s.twk;
+      streakData[o+11] = CORNERS[v][0]; // aAlong
+      streakData[o+12] = CORNERS[v][1]; // aSide
+    }
+  }
+  const streakBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, streakBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, streakData, gl.STATIC_DRAW);
+  const streakIdxBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, streakIdxBuf);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, streakIdx, gl.STATIC_DRAW);
+
+  // Point buffer: 1 vert per particle, 12 floats
+  const PT_STRIDE = 12;
+  const ptData = new Float32Array(pointBase.length * PT_STRIDE);
+  for (let i = 0; i < pointBase.length; i++) {
+    const s = pointBase[i];
+    const o = i * PT_STRIDE;
+    ptData[o+0] = s.angle;
+    ptData[o+1] = s.r;
+    ptData[o+2] = s.z0;
+    ptData[o+3] = s.speed;
+    ptData[o+4] = s.hue;
+    ptData[o+5] = s.bright;
+    ptData[o+6] = s.swirl;
+    ptData[o+7] = s.wobA;
+    ptData[o+8] = s.wobF;
+    ptData[o+9] = s.wobP;
+    ptData[o+10] = s.twk;
+    ptData[o+11] = s.kind;
+  }
+  const ptBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, ptBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, ptData, gl.STATIC_DRAW);
+
+  const FSZ = 4;
+  const STREAK_NAMES = ['aAngle','aR','aZ0','aSpeed','aHue','aBright','aSwirl','aWobAmp','aWobFreq','aWobPhase','aTwk','aAlong','aSide'];
+  const PT_NAMES     = ['aAngle','aR','aZ0','aSpeed','aHue','aBright','aSwirl','aWobAmp','aWobFreq','aWobPhase','aTwk','aKind'];
+
+  // Build a VAO (when supported) that records the attrib layout for a
+  // program+buffer ONCE. Replays with a single bindVAO() per frame instead
+  // of ~13 vertexAttribPointer calls. Returns null without VAO support,
+  // in which case we fall back to per-frame bindAttribs.
+  function buildStripeVAO(prog, buf, names, stride, idxBuf) {
+    const v = createVAO();
+    if (!v) return null;
+    bindVAO(v);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    for (let i = 0; i < names.length; i++) {
+      const loc = prog._a(names[i]);
+      if (loc < 0) continue;
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 1, gl.FLOAT, false, stride * FSZ, i * FSZ);
+    }
+    // Element-array binding is part of VAO state, so record it too.
+    if (idxBuf) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+    bindVAO(null);
+    return v;
+  }
+  function buildQuadVAO(prog, buf) {
+    const v = createVAO();
+    if (!v) return null;
+    bindVAO(v);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    const loc = prog._a('aPos');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    bindVAO(null);
+    return v;
+  }
+  // Fallback binder for when OES_vertex_array_object is missing.
+  function bindAttribs(prog, buf, names, stride, idxBuf) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    for (let i = 0; i < names.length; i++) {
+      const loc = prog._a(names[i]);
+      if (loc < 0) continue;
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 1, gl.FLOAT, false, stride * FSZ, i * FSZ);
+    }
+    if (idxBuf) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+  }
+  function bindQuadAttrib(prog, buf) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    const loc = prog._a('aPos');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  }
+
+  const streakVAO = buildStripeVAO(progStreak, streakBuf, STREAK_NAMES, STREAK_STRIDE, streakIdxBuf);
+  const ptVAO     = buildStripeVAO(progPt,     ptBuf,     PT_NAMES,     PT_STRIDE);
+  const bgVAO     = buildQuadVAO(progBg,    quadBuf);
+  const postVAO   = buildQuadVAO(progPost,  quadBuf);
+
+  // Lightning buffer
+  const MAX_BOLT_VERTS = 2048;
+  const boltBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, boltBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, MAX_BOLT_VERTS * 2 * FSZ, gl.DYNAMIC_DRAW);
+  const boltVAO = buildQuadVAO(progBolt, boltBuf);
+
+  // -------- Pre-resolve hot-path uniform locations --------
+  // Each frame we set ~40 uniforms. Caching them as plain locals here skips
+  // the _u() Map lookup (hash + compare) on every set, saving driver calls
+  // and GC pressure.
+  const uBg = {
+    uRes: progBg._u('uRes'), uVp: progBg._u('uVp'),
+    uTime: progBg._u('uTime'), uTubeSpin: progBg._u('uTubeSpin'),
+  };
+  const uStreak = {
+    uRes: progStreak._u('uRes'), uFocal: progStreak._u('uFocal'),
+    uTime: progStreak._u('uTime'), uTubeSpin: progStreak._u('uTubeSpin'),
+    uBendPx: progStreak._u('uBendPx'),
+    uZNear: progStreak._u('uZNear'), uZFar: progStreak._u('uZFar'),
+    uTailMs: progStreak._u('uTailMs'), uDpr: progStreak._u('uDpr'),
+    uShocks: progStreak._u('uShocks[0]'),
+  };
+  const uPt = {
+    uRes: progPt._u('uRes'), uFocal: progPt._u('uFocal'),
+    uTime: progPt._u('uTime'), uTubeSpin: progPt._u('uTubeSpin'),
+    uBendPx: progPt._u('uBendPx'),
+    uZNear: progPt._u('uZNear'), uZFar: progPt._u('uZFar'),
+    uDpr: progPt._u('uDpr'), uShocks: progPt._u('uShocks[0]'),
+  };
+  const uBolt = {
+    uRes: progBolt._u('uRes'),
+    uCol: progBolt._u('uCol'),
+    uA:   progBolt._u('uA'),
+  };
+  const uPost = {
+    uTex: progPost._u('uTex'), uRes: progPost._u('uRes'),
+    uVp: progPost._u('uVp'), uCA: progPost._u('uCA'),
+    uHueShift: progPost._u('uHueShift'),
+  };
+
+  // FBO
+  let fbo, fboTex;
+  function makeFbo(w, h) {
+    if (fbo) { gl.deleteFramebuffer(fbo); gl.deleteTexture(fboTex); }
+    fboTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, fboTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, fboTex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  // Uniforms that only change on resize (uniform state is per-program, so
+  // it persists across frames). Setting them here keeps ~15 redundant
+  // gl.uniform* driver calls out of the frame loop.
+  // Note the uDpr asymmetry below (streaks get DPR * SCENE_SCALE, points
+  // get SCENE_SCALE alone) is inherited from the original per-pass values;
+  // don't unify without re-checking streak widths and sprite sizes.
+  function applyStaticUniforms() {
+    gl.useProgram(progBg);
+    gl.uniform2f(uBg.uRes, W, H);
+    gl.useProgram(progStreak);
+    gl.uniform2f(uStreak.uRes, W, H);
+    gl.uniform1f(uStreak.uFocal, focal);
+    gl.uniform1f(uStreak.uZNear, Z_NEAR);
+    gl.uniform1f(uStreak.uZFar, Z_FAR);
+    gl.uniform1f(uStreak.uDpr, DPR * SCENE_SCALE);
+    gl.useProgram(progPt);
+    gl.uniform2f(uPt.uRes, W, H);
+    gl.uniform1f(uPt.uFocal, focal);
+    gl.uniform1f(uPt.uZNear, Z_NEAR);
+    gl.uniform1f(uPt.uZFar, Z_FAR);
+    gl.uniform1f(uPt.uDpr, SCENE_SCALE);
+    gl.useProgram(progBolt);
+    gl.uniform2f(uBolt.uRes, W, H);
+    gl.useProgram(progPost);
+    gl.uniform1i(uPost.uTex, 0);
+    gl.uniform2f(uPost.uRes, W, H);
+  }
+
+  let W=0, H=0, DPR=1, fboW=0, fboH=0;
+  // Derived from W/H once per resize; shared by the frame loop, bolts,
+  // shocks, and applyStaticUniforms so the formulas live in one place.
+  let minDim=0, focal=0, bendMaxPx=0, cx=0, cy=0, shockMaxR=0;
+  // Internal-res scale: render scene to a smaller FBO then upscale in post.
+  // The post pass already smears channels (CA), so softening is invisible
+  // and we save ~25–30% of pixel work.
+  const SCENE_SCALE = 0.85;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = Math.floor(window.innerWidth * DPR);
+    H = Math.floor(window.innerHeight * DPR);
+    canvas.width = W; canvas.height = H;
+    canvas.style.width = window.innerWidth + 'px';
+    canvas.style.height = window.innerHeight + 'px';
+    fboW = Math.max(1, Math.floor(W * SCENE_SCALE));
+    fboH = Math.max(1, Math.floor(H * SCENE_SCALE));
+    minDim = Math.min(W, H);
+    focal = minDim * 0.55;
+    bendMaxPx = minDim * 0.9;
+    cx = W / 2; cy = H / 2;
+    shockMaxR = Math.hypot(W, H) * 0.55;
+    makeFbo(fboW, fboH);
+    applyStaticUniforms();
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // One-time GL state: depth testing is never used, and additive (ONE, ONE)
+  // is the only blend function any pass uses — the frame loop only toggles
+  // BLEND on and off around it.
+  gl.disable(gl.DEPTH_TEST);
+  gl.blendFunc(gl.ONE, gl.ONE);
+
+  // input — autopilot: the tunnel wanders on its own.
+  // Sum of sines at incommensurate periods for each axis so the motion never
+  // repeats and never settles. Output ∈ roughly [-0.9, 0.9]; the existing
+  // easing `bendX += (bendTX - bendX) * 0.055` smooths the signal further.
+  let bendTX=0,bendTY=0,bendX=0,bendY=0;
+  function autopilot(t) {
+    const sx = 0.55 * Math.sin(t * 0.00013)
+             + 0.30 * Math.sin(t * 0.00029 + 1.7)
+             + 0.12 * Math.sin(t * 0.00047 + 3.1);
+    const sy = 0.55 * Math.sin(t * 0.00017 + 0.9)
+             + 0.30 * Math.sin(t * 0.00023 + 2.3)
+             + 0.12 * Math.sin(t * 0.00041 + 0.4);
+    bendTX = sx;
+    bendTY = sy;
+  }
+
+  // ---------- Lightning ----------
+  // For a bolt we store its projected polyline + ribbon verts in js and
+  // upload per frame (it's <=1-2 bolts, so cheap).
+  const bolts = [];
+
+  function projectSample(z, ang, r, bendPxX, bendPxY, focal) {
+    const zf = (z - Z_NEAR) / (Z_FAR - Z_NEAR);
+    const bF = zf * zf;
+    const scale = focal / z;
+    return [
+      W/2 + bendPxX * bF + Math.cos(ang) * r * scale,
+      H/2 + bendPxY * bF + Math.sin(ang) * r * scale,
+    ];
+  }
+
+  function buildRibbon(pts, thickness) {
+    // TRIANGLE_STRIP ribbon, 2 verts per point
+    const verts = new Float32Array(pts.length * 2 * 2);
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[Math.max(0, i-1)];
+      const b = pts[Math.min(pts.length-1, i+1)];
+      const dx = b[0]-a[0], dy = b[1]-a[1];
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy/len, ny = dx/len;
+      const cur = pts[i];
+      const endFade = Math.sin((i / (pts.length-1)) * Math.PI);
+      const t = thickness * (0.35 + 0.65 * endFade);
+      verts[i*4+0] = cur[0] + nx*t;
+      verts[i*4+1] = cur[1] + ny*t;
+      verts[i*4+2] = cur[0] - nx*t;
+      verts[i*4+3] = cur[1] - ny*t;
+    }
+    return verts;
+  }
+
+  function spawnBolt(bendPxX, bendPxY, spin) {
+    // Bolt follows the tunnel wall: sample a spiral path from z0 to z1,
+    // sweeping angle by ~0.6..2.5 rad over the span. Each anchor is
+    // projected through the same perspective+bend the particles use, so
+    // the arc appears wrapped around the cylinder.
+    const zStart = 0.45 + Math.random() * 1.6;
+    const zEnd   = zStart + 0.8 + Math.random() * 2.0;
+    const angStart = Math.random() * Math.PI * 2 + spin;
+    const angSweep = (0.6 + Math.random() * 1.9) * (Math.random() < 0.5 ? -1 : 1);
+
+    const ANCHORS = 10;
+    const anchors = [];
+    for (let i = 0; i < ANCHORS; i++) {
+      const t = i / (ANCHORS - 1);
+      const z = zStart + (zEnd - zStart) * t;
+      const ang = angStart + angSweep * t;
+      const r = TUBE_R * (0.92 + Math.random() * 0.16);
+      anchors.push(projectSample(z, ang, r, bendPxX, bendPxY, focal));
+    }
+
+    // Subdivide each anchor segment with midpoint jitter so it reads
+    // as a crackly bolt rather than a smooth arc.
+    let pts = anchors;
+    for (let d = 0; d < 4; d++) {
+      const next = [pts[0]];
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i], b = pts[i+1];
+        const mx = (a[0]+b[0])*0.5, my = (a[1]+b[1])*0.5;
+        const dx = b[0]-a[0], dy = b[1]-a[1];
+        const segLen = Math.hypot(dx,dy) || 1;
+        const nx = -dy/segLen, ny = dx/segLen;
+        const off = (Math.random()-0.5) * segLen * 0.45 * Math.pow(0.6, d);
+        next.push([mx+nx*off, my+ny*off]);
+        next.push(b);
+      }
+      pts = next;
+    }
+    // cap total length for the min-size gate
+    const first = pts[0], lastPt = pts[pts.length-1];
+    const dist = Math.hypot(lastPt[0]-first[0], lastPt[1]-first[1]);
+    if (dist < minDim * 0.1) return;
+    const thickness = (1.5 + Math.random()*2.5) * DPR;
+    const verts = buildRibbon(pts, thickness);
+    const white = Math.random() < 0.5;
+    bolts.push({
+      verts, count: pts.length * 2,
+      life: 0,
+      maxLife: 140 + Math.random()*200,
+      col: white ? [0.95, 0.99, 1.0] : [0.55, 0.82, 1.0],
+    });
+    // Emit a shockwave from the bolt's first anchor (its visible origin).
+    // Blueish even when the bolt is white, so shocks read as a separate
+    // pressure wave rather than a duplicate of the bolt's core color.
+    shocks.push({
+      x: first[0], y: first[1],
+      life: 0,
+      maxLife: 900 + Math.random() * 400,
+      col: [0.35, 0.72, 1.0],
+    });
+  }
+
+  // Shockwave state
+  const shocks = [];
+  // GPU-side uniform buffer (up to 4 concurrent shocks)
+  // Layout per entry: (originX, originY, radiusPx, intensity 0..1)
+  const shockUniform = new Float32Array(16);
+
+  // True when shockUniform changed and needs re-uploading. Shocks are live
+  // only a few seconds every ~22-38s; the rest of the time this lets the
+  // frame loop skip pushing 16 zeros to two programs every frame.
+  let shocksDirty = true;
+  let shockUniformZero = false;
+
+  function updateShocks(dt) {
+    // Advance and cull
+    for (let i = shocks.length - 1; i >= 0; i--) {
+      const s = shocks[i];
+      s.life += dt;
+      if (s.life >= s.maxLife) { shocks.splice(i, 1); continue; }
+    }
+    if (shocks.length === 0) {
+      shocksDirty = !shockUniformZero;
+      if (shocksDirty) shockUniform.fill(0);
+      shockUniformZero = true;
+      return;
+    }
+    shocksDirty = true;
+    shockUniformZero = false;
+    // Pack up to 4 into the uniform buffer (oldest first drops if >4)
+    shockUniform.fill(0);
+    const n = Math.min(4, shocks.length);
+    for (let i = 0; i < n; i++) {
+      const s = shocks[i];
+      const tN = s.life / s.maxLife;
+      const rad = shockMaxR * (1.0 - Math.pow(1.0 - tN, 2.0));
+      const intensity = tN < 0.08 ? (tN / 0.08) : Math.pow(1.0 - (tN - 0.08) / 0.92, 2.2);
+      shockUniform[i*4+0] = s.x;
+      shockUniform[i*4+1] = s.y;
+      shockUniform[i*4+2] = rad;
+      shockUniform[i*4+3] = intensity;
+    }
+  }
+
+  // ---------- frame ----------
+  let last = performance.now();
+  let tMs = 0;
+  let tubeSpin = 0;
+  let nextBoltAt = 1200;
+
+  // --- Virtual particle time ---
+  // Particles read their position from a uniform "uTime" which we decouple
+  // from real time. We advance it at a smoothly-varying multiplier around
+  // 1.0, driven by two low-frequency sines at incommensurate rates so the
+  // breathing never reads as a loop.
+  let pTime = 0;
+  let warp = 0;            // current extra speed on top of 1.0 (can be +/-)
+
+  // Cap rendering at the display's native refresh rate. WebKit has no API
+  // that reports it, so we measure: rAF fires once per display frame, so
+  // the median timestamp delta over CAL_SAMPLES frames (after CAL_WARMUP
+  // frames while the page settles) is the display's frame interval. The
+  // cap is that interval minus a little slack so timer jitter can never
+  // push us under one native frame and cause a skip. We render uncapped
+  // while calibrating; all animation is dt-based, so skipped callbacks
+  // are invisible.
+  const CAL_WARMUP = 10, CAL_SAMPLES = 30;
+  const CAP_SLACK_MS = 1.5;
+  let calDeltas = [];
+  let calPrev = 0;
+  let calibrating = true;
+  let minFrameMs = 0;
+  let lastRender = 0;
+  window.__vortex = { hz: 0, rendered: 0 };  // debug/verification hook
+
+  function calibrate(now) {
+    if (calPrev > 0) calDeltas.push(now - calPrev);
+    calPrev = now;
+    if (calDeltas.length < CAL_WARMUP + CAL_SAMPLES) return;
+    const samples = calDeltas.slice(CAL_WARMUP).sort((a, b) => a - b);
+    const median = samples[samples.length >> 1];
+    minFrameMs = median - CAP_SLACK_MS;
+    window.__vortex.hz = Math.round(1000 / median);
+    calibrating = false;
+    calDeltas = null;  // sample buffer no longer needed
+  }
+
+  function frame(now) {
+    if (calibrating) calibrate(now);
+    else if (now - lastRender < minFrameMs) { requestAnimationFrame(frame); return; }
+    lastRender = now;
+    window.__vortex.rendered++;
+    const dt = Math.min(48, now - last);
+    last = now;
+    tMs += dt;
+
+    // Smoothly-varying flow speed. Sum of two sines at incommensurate rates,
+    // scaled so warp ∈ roughly [-0.35, +0.55] (so total speed 0.65..1.55× base).
+    // This gives a slow "breathing" that eases in and out without discrete events.
+    const s1 = Math.sin(tMs * 0.00028);         // ~22s period
+    const s2 = Math.sin(tMs * 0.00041 + 1.7);   // ~15s period, offset
+    warp = 0.10 + s1 * 0.28 + s2 * 0.18;        // centered slightly >0
+    // Final multiplier stays positive; ease around 1.0 + warp
+    const speedMul = Math.max(0.5, 1.0 + warp);
+
+    // Virtual particle time advances at speedMul × real dt
+    pTime += dt * speedMul;
+
+    updateShocks(dt);
+
+    autopilot(tMs);
+    bendX += (bendTX - bendX) * 0.055;
+    bendY += (bendTY - bendY) * 0.055;
+    // Spin direction follows which side the autopilot is bending toward:
+    // bendX ∈ [-1,+1] drives a signed multiplier so the tube rotates one way
+    // on the left, the other on the right, with a smooth deadzone near center.
+    // Magnitude scales with |bendX| so edges spin faster.
+    const spinDir = bendX;
+    const spinRate = 0.00028 * (0.15 + Math.abs(spinDir) * 1.35) * Math.sign(spinDir || 1);
+    tubeSpin += spinRate * dt;
+
+    // Color drift: very subtle oscillation biased toward cyan/violet so we
+    // never slip into warm/green territory. ±~4° around a small cool offset.
+    const hueShift = -0.02 + Math.sin(tMs * 0.00006) * 0.07;
+
+    const bendPxX = bendX * bendMaxPx;
+    const bendPxY = bendY * bendMaxPx;
+    const vpX = cx + bendPxX * 0.75;
+    const vpY = cy + bendPxY * 0.75;
+
+    // --- render scene to FBO (at reduced internal resolution) ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, fboW, fboH);
+
+    // background + starfield (single full-screen pass)
+    gl.useProgram(progBg);
+    gl.disable(gl.BLEND);
+    if (bgVAO) bindVAO(bgVAO); else bindQuadAttrib(progBg, quadBuf);
+    gl.uniform2f(uBg.uVp, vpX, vpY);
+    gl.uniform1f(uBg.uTime, tMs);
+    gl.uniform1f(uBg.uTubeSpin, tubeSpin);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    gl.enable(gl.BLEND);
+
+    // streaks (indexed quads)
+    gl.useProgram(progStreak);
+    if (streakVAO) bindVAO(streakVAO);
+    else bindAttribs(progStreak, streakBuf, STREAK_NAMES, STREAK_STRIDE, streakIdxBuf);
+    gl.uniform1f(uStreak.uTime, pTime);
+    gl.uniform1f(uStreak.uTubeSpin, tubeSpin);
+    gl.uniform2f(uStreak.uBendPx, bendPxX, bendPxY);
+    gl.uniform1f(uStreak.uTailMs, 140 * (0.85 + warp * 0.4));
+    if (shocksDirty) gl.uniform4fv(uStreak.uShocks, shockUniform);
+    gl.drawElements(gl.TRIANGLES, streakIdx.length, gl.UNSIGNED_SHORT, 0);
+
+    // points (glints + haze)
+    gl.useProgram(progPt);
+    if (ptVAO) bindVAO(ptVAO); else bindAttribs(progPt, ptBuf, PT_NAMES, PT_STRIDE);
+    gl.uniform1f(uPt.uTime, pTime);
+    gl.uniform1f(uPt.uTubeSpin, tubeSpin);
+    gl.uniform2f(uPt.uBendPx, bendPxX, bendPxY);
+    if (shocksDirty) gl.uniform4fv(uPt.uShocks, shockUniform);
+    gl.drawArrays(gl.POINTS, 0, pointBase.length);
+
+    // lightning
+    if (tMs > nextBoltAt) {
+      const count = Math.random() < 0.08 ? 2 : 1;
+      for (let i = 0; i < count; i++) spawnBolt(bendPxX, bendPxY, tubeSpin);
+      nextBoltAt = tMs + 22000 + Math.random() * 16000; // ~22–38s between strikes
+    }
+    if (bolts.length) {
+      gl.useProgram(progBolt);
+      if (boltVAO) { bindVAO(boltVAO); gl.bindBuffer(gl.ARRAY_BUFFER, boltBuf); }
+      else { bindQuadAttrib(progBolt, boltBuf); }
+      for (let i = bolts.length-1; i >= 0; i--) {
+        const b = bolts[i];
+        b.life += dt;
+        if (b.life >= b.maxLife) { bolts.splice(i,1); continue; }
+        const tN = b.life / b.maxLife;
+        const intensity = tN < 0.12 ? (tN / 0.12) : Math.pow(1.0 - (tN - 0.12) / 0.88, 1.8);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, b.verts);
+        gl.uniform3f(uBolt.uCol, b.col[0], b.col[1], b.col[2]);
+        gl.uniform1f(uBolt.uA, intensity);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, b.count);
+      }
+    }
+
+    // --- post to screen ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.useProgram(progPost);
+    gl.disable(gl.BLEND);
+    if (postVAO) bindVAO(postVAO); else bindQuadAttrib(progPost, quadBuf);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, fboTex);
+    gl.uniform2f(uPost.uVp, vpX, vpY);
+    const bendMag = Math.hypot(bendX, bendY);
+    gl.uniform1f(uPost.uCA, (2.0 + bendMag * 12.0 + Math.max(0, warp) * 4.0) * DPR);
+    gl.uniform1f(uPost.uHueShift, hueShift);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+
+
+</body></html>
